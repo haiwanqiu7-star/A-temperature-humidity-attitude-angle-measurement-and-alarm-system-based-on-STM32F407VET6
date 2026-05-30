@@ -1,0 +1,47 @@
+# OS/editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.tmp
+*.bak
+*.log
+
+# Keil MDK generated output
+MDK-ARM/BMP/
+MDK-ARM/build/
+MDK-ARM/Objects/
+MDK-ARM/Listings/
+MDK-ARM/*.uvguix.*
+MDK-ARM/*.lst
+MDK-ARM/*.scvd
+MDK-ARM/,codex/
+MDK-ARM/.codex/
+MDK-ARM/.cmsis/
+
+# IAR generated output
+EWARM/Debug/
+EWARM/Release/
+EWARM/settings/
+
+# Build artifacts
+*.o
+*.d
+*.crf
+*.axf
+*.elf
+*.hex
+*.map
+*.bin
+*.s19
+*.objlist
+*.dep
+*.lnp
+*.htm
+
+# Python host app local files
+HOST/__pycache__/
+HOST/.venv/
+HOST/venv/
+HOST/dist/
+HOST/build/
+HOST/*.spec
