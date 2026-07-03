@@ -45,3 +45,7 @@ HOST/venv/
 HOST/dist/
 HOST/build/
 HOST/*.spec
+
+# Runtime TCP captures
+tcp_data.csv
+tcp_log.txt

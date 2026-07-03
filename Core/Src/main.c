@@ -19,12 +19,12 @@
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
 #include "adc.h"
-#include "gpio.h"
+#include "dma.h"
 #include "fatfs.h"
 #include "i2c.h"
 #include "spi.h"
 #include "usart.h"
-
+#include "gpio.h"
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
@@ -96,6 +96,7 @@ void SystemClock_Config(void);
 // 读取 MPU6050 的 WHO_AM_I 寄存器，确认芯片 ID 和地址正确
 HAL_StatusTypeDef MPU6050_ReadID(uint8_t *id, uint8_t *addr);
 uint8_t MPU6050_DMPInitDebug(void);
+char esp32_boot_rx_buf[128];
 /* USER CODE END 0 */
 
 /**
@@ -127,13 +128,14 @@ int main(void)
 
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
+  MX_DMA_Init();
   MX_ADC1_Init();
   MX_USART1_UART_Init();
   MX_I2C1_Init();
   MX_SPI1_Init();
   MX_FATFS_Init();
+  MX_USART2_UART_Init();
   /* USER CODE BEGIN 2 */
-
   Buzzer_Off();
   UART_PrintText("START\r\n");
   // SD_Test_WriteFile();
@@ -141,11 +143,14 @@ int main(void)
   // 先初始化 OLED，否则后面的提示信息无法显示
   OLED_Init();
   OLED_ShowString(1, 1, "BOOT");
- 
-
   HAL_Delay(500);
   OLED_Clear();
 
+  memset(esp32_boot_rx_buf, 0, sizeof(esp32_boot_rx_buf));
+  HAL_UART_Receive(&huart2,
+                  (uint8_t*)esp32_boot_rx_buf,
+                  sizeof(esp32_boot_rx_buf),
+                  pdMS_TO_TICKS(100));
   // 初始化 BME280：读取芯片 ID、软复位、读取校准参数并配置采样模式
   bme_ret =BME280_Init();
   {
@@ -216,8 +221,43 @@ int main(void)
           HAL_Delay(500);
           OLED_Clear();
        }
+      if(strstr(esp32_boot_rx_buf, "ESP32_WIFI_OK"))
+      {
+        OLED_ShowString(1, 1, "ESP32 WIFI OK");
+
+      if(strstr(esp32_boot_rx_buf, "ESP32_TCP_OK"))
+      {
+        OLED_ShowString(2, 1, "ESP32 TCP OK");
+      }
+      else if(strstr(esp32_boot_rx_buf, "ESP32_TCP_ERR"))
+      {
+        OLED_ShowString(2, 1, "ESP32 TCP ERR");
+      }
+      }
+      else if(strstr(esp32_boot_rx_buf, "ESP32_WIFI_ERR"))
+      {
+        OLED_ShowString(1, 1, "ESP32 WIFI ERR");
+      }
+      HAL_Delay(1000);
       
   }
+  memset(esp32_dma_rx_buf, 0, sizeof(esp32_dma_rx_buf));
+  esp32_rx_index = 0U;
+  esp32_rx_ready = 0U;
+  // HAL_UART_Receive_IT(&huart2, &esp32_rx_byte, 1);//USART2 每收到 1 个字节，就进一次接收完成回调。
+
+  /* Start USART2 DMA + IDLE reception for ESP32 commands.
+   * This call does not read data in a loop. It arms the UART and DMA hardware:
+   * USART2 receives bytes, DMA moves them into esp32_dma_rx_buf, and the HAL
+   * calls HAL_UARTEx_RxEventCallback() when an IDLE event marks frame end.
+   * The callback restarts ReceiveToIdle DMA for the next command.
+   */
+  HAL_UARTEx_ReceiveToIdle_DMA(&huart2, esp32_dma_rx_buf, ESP32_DMA_RX_BUF_LEN);
+
+  /* Do not generate callbacks at half buffer.
+   * For command reception, only IDLE/end events are useful.
+   */
+  __HAL_DMA_DISABLE_IT(huart2.hdmarx, DMA_IT_HT);
   UART_PrintText("BEFORE FREERTOS\r\n");
   freertos_start();
   UART_PrintText("FREERTOS RETURNED\r\n");

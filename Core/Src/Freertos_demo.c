@@ -18,19 +18,33 @@
 #include "spi.h"
 #include "ff.h"
 #include "sd_spi.h"
+#include "dma.h"
 
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
+
 
 SystemData_t g_system_data;
+Systemconfig_t g_system_config =
+{
+    30.0f, /* temp_high_limit: temperature high alarm threshold, unit C */
+    20.0f, /* temp_low_limit: temperature low alarm threshold, unit C */
+    80.0f, /* humidity_high_limit: humidity high alarm threshold, unit %RH */
+    20.0f, /* humidity_low_limit: humidity low alarm threshold, unit %RH */
+    1U,    /* eco_mode_mode: reserved switch for later low-power/eco mode */
+    1U,    /* log_enabled: reserved switch for SD logging */
+    1U     /* upload_enabled: reserved switch for ESP32 upload */
+};
 SemaphoreHandle_t data_mutex;/*保护系统数据的互斥锁*/
+SemaphoreHandle_t config_mutex;/*保护系统配置的互斥锁*/
+SemaphoreHandle_t esp32_uart_mutex;/*保护USART2发送，避免task8上传和task9 ACK同时抢串口*/
 
 extern uint8_t mpu_ready;   
 extern uint8_t bme_ready;
 extern uint8_t oled_page;
 BME280_Data_t bme_data;
 static SemaphoreHandle_t i2c_mutex = NULL;
-
 float mpu_pitch = 0.0f;
 float mpu_roll = 0.0f;  
 float mpu_yaw = 0.0f;
@@ -40,7 +54,6 @@ float mpu_yaw = 0.0f;
 #define  START_TASK_PRIO  1
 TaskHandle_t start_task_handle;
 void start_task(void *pvParameters);
-
 
 /*启动任务1的配置*/
 #define  TASK1_STACK 128
@@ -79,11 +92,24 @@ void task5(void *pvParameters);
 #define SD_LOG_QUEUE_WAIT_MS     1000U
 TaskHandle_t task6_handle;
 void task6(void *pvParameters);
+
 /*启动任务7的配置*/
 #define TASK7_STACK 128
 #define TASK7_PRIO 2
 TaskHandle_t task7_handle;
 void task7(void *pvParameters);
+
+/*启动任务8的配置*/
+#define TASK8_STACK 512
+#define TASK8_PRIO 2
+TaskHandle_t task8_handle;
+void task8(void *pvParameters);
+
+/*启动任务9的配置*/
+#define TASK9_STACK 384
+#define TASK9_PRIO 2
+TaskHandle_t task9_handle;
+void task9(void *pvParameters);
 
 static int32_t float_to_centi(float value);
 // static uint32_t abs_i32_to_u32(int32_t value);
@@ -96,6 +122,7 @@ static int32_t float_to_centi(float value);
 /*队列句柄*/
 QueueHandle_t uart_queue_handle;
 QueueHandle_t SD_queue_handle;
+QueueHandle_t esp32_cmd_queue_handle = NULL;
 EventGroupHandle_t event_group_handle;/*事件标志组句柄*/
 EventGroupHandle_t event_alarm_handle;/*报警事件标志组句柄*/
 void freertos_start(void)
@@ -167,7 +194,48 @@ void freertos_start(void)
             }
         }
     }
-    
+    /*创建保护系统配置的互斥锁即保护g_system_config*/
+    config_mutex = xSemaphoreCreateMutex();
+    {
+        if(config_mutex == NULL)
+        {
+            UART_PrintText("CONFIG MUTEX ERR\r\n");
+            LED_TOGGLE(3);
+            taskDISABLE_INTERRUPTS();
+            while(1)
+            {
+            }
+        }
+    }
+    /* 创建保护 USART2 发送的互斥锁。
+     * task8 会周期性给 ESP32 上传数据，task9 会给 ESP32 回复 ACK/ERR。
+     * 两个任务如果同时调用 HAL_UART_Transmit(&huart2)，串口内容可能混在一起，
+     * 所以所有发给 ESP32 的内容都要共用这一把锁。
+     */
+    esp32_uart_mutex = xSemaphoreCreateMutex();
+    if(esp32_uart_mutex == NULL)
+    {
+        UART_PrintText("ESP32 UART MUTEX ERR\r\n");
+        LED_TOGGLE(3);
+        taskDISABLE_INTERRUPTS();
+        while(1)
+        {
+        }
+    }
+    /*创建一个任务队列用于EP32传输数据的buffer*/
+    esp32_cmd_queue_handle=xQueueCreate(ESP32_CMD_QUEUE_LEN,sizeof(Esp32CmdMsg_t));
+    if(esp32_cmd_queue_handle==NULL)
+    {
+        UART_Log("ESP32 CMD QUEUE CREATE ERR\r\n");
+        taskDISABLE_INTERRUPTS();
+        while(1)
+        {
+        }
+    }
+    else
+    {
+        UART_Log("ESP32 CMD QUEUE CREATE SUCCESS\r\n");
+    }
     /*1.创建一个启动任务*/
     create_ret = xTaskCreate( (TaskFunction_t) start_task,       /*任务函数*/
                ( char *)  "start_task",/*任务名字*/
@@ -216,6 +284,7 @@ void start_task(void *pvParameters)
                (void *)NULL,       /*传递给任务函数的参数*/
                (UBaseType_t) TASK2_PRIO,   /*任务优先级，数值越大优先级越高*/
                (TaskHandle_t*)&task2_handle);/*返回创建的任务句柄*/
+
      xTaskCreate((TaskFunction_t) task3,       /*任务函数*/
                ( char *)  "task3",/*任务名字*/
                (configSTACK_DEPTH_TYPE) TASK3_STACK,/*任务堆栈大小*/
@@ -229,24 +298,42 @@ void start_task(void *pvParameters)
                (void*) NULL,       /*传递给任务函数的参数*/
                (UBaseType_t) TASK4_PRIO,   /*任务优先级，数值越大优先级越高*/
                (TaskHandle_t*) &task4_handle);/*返回创建的任务句柄*/
+
     xTaskCreate((TaskFunction_t) task5,
                 (char*) "task5",
                 (configSTACK_DEPTH_TYPE) TASK5_STACK,
                 (void*)NULL,
                 (UBaseType_t) TASK5_PRIO,
                 (TaskHandle_t*)&task5_handle);
+
     xTaskCreate((TaskFunction_t) task6,
                 (char*) "task6",
                 (configSTACK_DEPTH_TYPE) TASK6_STACK,
                 (void*)NULL,
-                (configSTACK_DEPTH_TYPE) TASK6_PRIO,
+                (UBaseType_t) TASK6_PRIO,
                 (TaskHandle_t*)&task6_handle);
+
     xTaskCreate((TaskFunction_t) task7,
                 (char*) "task7",
                 (configSTACK_DEPTH_TYPE) TASK7_STACK,
                 (void*)NULL,
                 (UBaseType_t) TASK7_PRIO,
                 (TaskHandle_t*)&task7_handle);
+
+    xTaskCreate((TaskFunction_t) task8,
+                (char*) "task8",
+                (configSTACK_DEPTH_TYPE) TASK8_STACK,
+                (void*)NULL,
+                (UBaseType_t) TASK8_PRIO,
+                (TaskHandle_t*)&task8_handle);
+
+    xTaskCreate((TaskFunction_t) task9,
+                (char*) "task9",
+                (configSTACK_DEPTH_TYPE) TASK9_STACK,
+                (void*)NULL,
+                (UBaseType_t) TASK9_PRIO,
+                (TaskHandle_t*)&task9_handle);
+
     /*退出临界区后再删除启动任务，否则 taskEXIT_CRITICAL() 不会被执行*/
     taskEXIT_CRITICAL();
     vTaskDelete(NULL);/*删除启动任务*/
@@ -256,7 +343,11 @@ void start_task(void *pvParameters)
 #define EVENT_MPU_INIT_ERR        (1U << 1)   /* 事件标志位1：MPU6050 初始化失败 */
 #define EVENT_BME_READ_ERR        (1U << 2)   /* 事件标志位2：BME280 读取失败 */
 #define EVENT_MPU_READ_ERR        (1U << 3)   /* 事件标志位3：MPU6050 读取失败 */
-#define EVENT_SENSOR_ERR_MASK     (EVENT_BME_INIT_ERR | EVENT_MPU_INIT_ERR | EVENT_BME_READ_ERR | EVENT_MPU_READ_ERR)
+#define EVENT_ESP32_WIFI_OK       (1U << 4)   /* 事件标志位4：ESP32 WiFi 连接成功 */
+#define EVENT_ESP32_WIFI_ERR      (1U << 5)   /* 事件标志位5：ESP32 WiFi 连接失败 */
+#define EVENT_ESP32_TCP_OK        (1U << 6)   /* 事件标志位6：ESP32 TCP 连接成功 */
+#define EVENT_ESP32_TCP_ERR       (1U << 7)   /* 事件标志位7：ESP32 TCP 连接失败 */
+#define EVENT_SENSOR_ERR_MASK     (EVENT_BME_INIT_ERR | EVENT_MPU_INIT_ERR | EVENT_BME_READ_ERR | EVENT_MPU_READ_ERR | EVENT_ESP32_WIFI_ERR | EVENT_ESP32_TCP_ERR | EVENT_ESP32_WIFI_OK | EVENT_ESP32_TCP_OK)
 #define EVENT_ALARM_MPPU_SHAKE    (1U << 0)   /* 报警事件标志位0：MPU6050 检测到抖动 */
 #define EVENT_ALARM_TEMP_HIGH     (1U << 1)   /* 报警事件标志位1：温度过高 */
 #define EVENT_ALARM_TEMP_LOW      (1U << 2)   /* 报警事件标志位2：温度过低 */
@@ -264,6 +355,7 @@ void start_task(void *pvParameters)
 #define EVENT_ALARM_HUMIDITY_LOW  (1U << 4)   /* 报警事件标志位4：湿度过低 */
 #define EVENT_ALARM_MASK         (EVENT_ALARM_MPPU_SHAKE | EVENT_ALARM_TEMP_HIGH | EVENT_ALARM_TEMP_LOW | EVENT_ALARM_HUMIDITY_HIGH | EVENT_ALARM_HUMIDITY_LOW)
 #define TASK4_ERROR_DISPLAY_MS   2000U
+#define ESP32_CMD_TEMP_HIGH_PREFIX "SET_TEMP="
 
 static int32_t float_to_centi(float value)
 {
@@ -300,9 +392,19 @@ void task1(void *pvParameters)
 void task2(void *pvParameters) 
 {
     uint8_t bme_detect_result;
+    uint8_t bme_read_ok;
+    float temperature_snapshot;
+    float humidity_snapshot;
+    float pressure_snapshot;
     (void)pvParameters;
     while(1)
     {
+        bme_detect_result = 0U;
+        bme_read_ok = 0U;
+        temperature_snapshot = 0.0f;
+        humidity_snapshot = 0.0f;
+        pressure_snapshot = 0.0f;
+
         if (xSemaphoreTake(i2c_mutex, portMAX_DELAY) == pdTRUE)
         {
             if(bme_ready!=1)
@@ -324,48 +426,64 @@ void task2(void *pvParameters)
                     /* 成功读取到 BME280 数据后，更新全局系统数据结构。 */
                     if(xSemaphoreTake(data_mutex,portMAX_DELAY)==pdTRUE)
                     {
-                        /* 读取成功：LED2 亮，进行buzzer提示 */
+                        /* 读取成功：LED2 亮，并更新系统数据。
+                         * 蜂鸣器检测放到释放 data_mutex 和 i2c_mutex 之后执行，
+                         * 避免 Buzzer_Beep() 里的 vTaskDelay() 占住互斥锁。
+                         */
                         LED_ON(2);
-                        bme_detect_result = Buzzer_BME280_Detect();
-                        if(bme_detect_result==1U)
-                        {
-                            /* 温度过高报警 */
-                            xEventGroupSetBits(event_alarm_handle,EVENT_ALARM_TEMP_HIGH);
-                        }
-                        if(bme_detect_result==2U)
-                        {
-                            /* 温度过低报警 */
-                            xEventGroupSetBits(event_alarm_handle,EVENT_ALARM_TEMP_LOW);
-                        }
-                        if(bme_detect_result==3U)
-                        {
-                            /* 湿度过高报警 */
-                            xEventGroupSetBits(event_alarm_handle,EVENT_ALARM_HUMIDITY_HIGH);
-                        }
-                        if(bme_detect_result==4U)
-                        {
-                            /* 湿度过低报警 */
-                            xEventGroupSetBits(event_alarm_handle,EVENT_ALARM_HUMIDITY_LOW);
-                        }
                         g_system_data.temperature = bme_data.temperature / 100.0f;
                         g_system_data.humidity = bme_data.humidity / 100.0f;
                         g_system_data.pressure = bme_data.pressure;
                         g_system_data.bme_ok = 1U;
+
+                        temperature_snapshot = g_system_data.temperature;
+                        humidity_snapshot = g_system_data.humidity;
+                        pressure_snapshot = g_system_data.pressure;
+                        bme_read_ok = 1U;
                         
                         xSemaphoreGive(data_mutex);
                     }
-                    UART_Log("BME280 READ OK: T=%.2fC H=%.2f%% P=%.2fhPa\r\n",
-                             g_system_data.temperature,
-                             g_system_data.humidity,
-                             g_system_data.pressure / 100.0f);     
-                    SD_Log("BME280 READ OK: T=%.2fC H=%.2f%% P=%.2fhPa\r\n",
-                           g_system_data.temperature,
-                           g_system_data.humidity,
-                           g_system_data.pressure / 100.0f);
                 }
             }
             
             xSemaphoreGive(i2c_mutex);
+        }
+
+        if (bme_read_ok != 0U)
+        {
+            /* 这里已经释放了 I2C 和数据互斥锁。
+             * 即使 Buzzer_BME280_Detect() 内部触发蜂鸣延时，也不会阻塞其它任务访问 I2C/OLED/系统数据。
+             */
+            bme_detect_result = Buzzer_BME280_Detect();
+            if(bme_detect_result==1U)
+            {
+                /* 温度过高报警 */
+                xEventGroupSetBits(event_alarm_handle,EVENT_ALARM_TEMP_HIGH);
+            }
+            if(bme_detect_result==2U)
+            {
+                /* 温度过低报警 */
+                xEventGroupSetBits(event_alarm_handle,EVENT_ALARM_TEMP_LOW);
+            }
+            if(bme_detect_result==3U)
+            {
+                /* 湿度过高报警 */
+                xEventGroupSetBits(event_alarm_handle,EVENT_ALARM_HUMIDITY_HIGH);
+            }
+            if(bme_detect_result==4U)
+            {
+                /* 湿度过低报警 */
+                xEventGroupSetBits(event_alarm_handle,EVENT_ALARM_HUMIDITY_LOW);
+            }
+
+            UART_Log("BME280 READ OK: T=%.2fC H=%.2f%% P=%.2fhPa\r\n",
+                     temperature_snapshot,
+                     humidity_snapshot,
+                     pressure_snapshot / 100.0f);
+            SD_Log("BME280 READ OK: T=%.2fC H=%.2f%% P=%.2fhPa\r\n",
+                   temperature_snapshot,
+                   humidity_snapshot,
+                   pressure_snapshot / 100.0f);
         }
         
 
@@ -386,6 +504,7 @@ void task3(void *pvParameters)
    while(1)
    {
        LED_TOGGLE(3);
+       mpu_detect_result = 0U;
        
        if(xSemaphoreTake(i2c_mutex,portMAX_DELAY)==pdTRUE)
        {
@@ -413,17 +532,24 @@ void task3(void *pvParameters)
                     xSemaphoreGive(data_mutex);
                     UART_Log("MPU6050 READ OK: Pitch=%.2f Roll=%.2f Yaw=%.2f\r\n", mpu_pitch, mpu_roll, mpu_yaw);
                     SD_Log("MPU6050 READ OK: Pitch=%.2f Roll=%.2f Yaw=%.2f\r\n", mpu_pitch, mpu_roll, mpu_yaw);
+                    /* Buzzer_MPU6050_Detect() 会读取 MPU6050 加速度，所以仍然放在 I2C 锁内。
+                     * 但它现在只返回是否需要报警，不再直接 Buzzer_Beep() 延时。
+                     */
                     mpu_detect_result = Buzzer_MPU6050_Detect();
-                    if(mpu_detect_result==1U)
-                    {
-                        /* 检测到抖动报警 */
-                        xEventGroupSetBits(event_alarm_handle,EVENT_ALARM_MPPU_SHAKE);
-                    }
   
                 }
             }
 
             xSemaphoreGive(i2c_mutex);
+       }
+
+       if(mpu_detect_result==1U)
+       {
+           /* 检测到抖动报警。
+            * 蜂鸣器延时放在释放 I2C 锁之后执行，避免 MPU/BME/OLED 被蜂鸣时间阻塞。
+            */
+           xEventGroupSetBits(event_alarm_handle,EVENT_ALARM_MPPU_SHAKE);
+           Buzzer_Beep(BUZZER_MPU6050_BEEP_MS);
        }
          vTaskDelay(pdMS_TO_TICKS(1000U));       
         
@@ -446,7 +572,6 @@ void task4(void *pvParameters)
 
     while(1)
     {
-
         uint8_t show_error = 0U;
         uint8_t clear_after_error = 0U;
         uint8_t current_page;
@@ -461,7 +586,6 @@ void task4(void *pvParameters)
             data_snapshot = g_system_data;
             xSemaphoreGive(data_mutex);
         }
-
 
         now = HAL_GetTick();
         current_page = (uint8_t)((now / 5000U) % 2U);
@@ -520,6 +644,17 @@ void task4(void *pvParameters)
                 if ((last_error_bits & EVENT_MPU_READ_ERR) != 0U)
                 {
                     OLED_ShowString(error_line, 1, "MPU6050 READ ERR");
+                    error_line++;
+                }
+                if((last_error_bits & EVENT_ESP32_WIFI_ERR) != 0U)
+                {
+                    OLED_ShowString(error_line, 1, "ESP32 WIFI ERR");
+                    error_line++;
+                }
+                if((last_error_bits&EVENT_ESP32_TCP_ERR)!=0U)
+                {
+                    OLED_ShowString(error_line, 1, "ESP32 TCP ERR");
+                    error_line++;
                 }
             }
             else
@@ -602,6 +737,7 @@ void task5(void *pvParameters)
 void task6(void *pvParameters)
 {
     EventBits_t alarm_bits = 0;
+    EventBits_t data_bits  = 0;
     static SD_Msg_t SD_msg;
     static FATFS fs;
     static FIL data_file;
@@ -629,8 +765,14 @@ void task6(void *pvParameters)
             pdTRUE,
             pdFALSE,
             0);
+        data_bits=xEventGroupWaitBits(
+            event_group_handle,
+            EVENT_SENSOR_ERR_MASK,
+            pdFALSE,
+            pdFALSE,
+            0
+        );
 
-           
         if (file_open == 0U)
         {
             for (retry = 0U; retry < 3U; retry++)
@@ -859,6 +1001,43 @@ void task6(void *pvParameters)
                 continue;
              }
         }
+        if(data_bits&EVENT_ESP32_WIFI_OK)
+        {
+            const char *alarm_txt = "INFO: ESP32 WIFI OK\r\n";
+            alarm_len = strlen(alarm_txt);
+            alarm_res = f_write(&alarm_file, alarm_txt, (UINT)alarm_len, &bw);
+            if((alarm_res==FR_OK)&&(bw==(UINT)alarm_len))
+            {
+                alarm_res = f_sync(&alarm_file);
+            }
+            if(alarm_res!=FR_OK)
+            {
+                UART_Log("SD WRITE ERR:%d\r\n",(int)alarm_res);
+                f_close(&alarm_file);
+                f_close(&data_file);
+                file_open=0U;
+                vTaskDelay(pdMS_TO_TICKS(500U));
+                continue;
+            }
+        }
+        if(data_bits&EVENT_ESP32_TCP_OK)
+        {
+            const char *alarm_txt = "INFO: ESP32 TCP OK\r\n";
+            alarm_len = strlen(alarm_txt);
+            alarm_res = f_write(&alarm_file, alarm_txt, (UINT)alarm_len, &bw);
+            if((alarm_res==FR_OK)&&(bw==(UINT)alarm_len))
+            {
+                alarm_res = f_sync(&alarm_file);
+            }
+            if(alarm_res!=FR_OK)
+            {
+                UART_Log("SD WRITE ERR:%d\r\n",(int)alarm_res);
+                f_close(&alarm_file);
+                file_open=0U;
+                vTaskDelay(pdMS_TO_TICKS(500U));
+                continue;
+            }
+        }
        
     }
 }
@@ -881,12 +1060,175 @@ void task7(void *pvParameters)
         UART_Log("task4 stack left:%u\r\n",(unsigned int)uxTaskGetStackHighWaterMark(task4_handle));
         UART_Log("task5 stack left:%u\r\n",(unsigned int)uxTaskGetStackHighWaterMark(task5_handle));
         UART_Log("task6 stack left:%u\r\n",(unsigned int)uxTaskGetStackHighWaterMark(task6_handle));
+        UART_Log("task8 stack left:%u\r\n",(unsigned int)uxTaskGetStackHighWaterMark(task8_handle));
+        UART_Log("task9 stack left:%u\r\n",(unsigned int)uxTaskGetStackHighWaterMark(task9_handle));
         UART_Log("===== Monitor End =====\r\n");
         vTaskDelay(pdMS_TO_TICKS(10000U)); /* 每10秒监控一次，避免监控本身对系统性能影响过大 */
     }
 }
+/**
+ * @description: 任务8:STM32F407与ESP32的通信
+ * @param {void} *pvParameters
+ * @return {*}
+ */
+void task8(void *pvParameters)
+{
+    SystemData_t local_data;
+     /* 任务8 负责与 ESP32 通信，定期发送系统数据快照。发送频率不宜过高，避免占用过多 CPU 时间和通信带宽。 */
+    char tx_buf[180]; /* 根据实际数据格式调整缓冲区大小 */
+    (void)pvParameters;
+    while(1)
+    {
+        if(xSemaphoreTake(data_mutex,portMAX_DELAY)==pdTRUE)
+        {
+            local_data=g_system_data;
+            xSemaphoreGive(data_mutex);
+        }
+        snprintf(tx_buf,sizeof(tx_buf),
+                 "T:%.2fC H:%.2f%% P:%.2fhPa Pitch:%.2f Roll:%.2f Yaw:%.2f\r\n",
+                 local_data.temperature,
+                 local_data.humidity,
+                 local_data.pressure,
+                 local_data.pitch,
+                 local_data.roll,
+                 local_data.yaw);
+        /* 发送给 ESP32 的数据统一走 ESP32_SendText()。
+         * 该函数内部会使用 esp32_uart_mutex，避免和 task9 的 ACK/ERR 应答抢 USART2。
+         */
+        ESP32_SendText(tx_buf);
+        vTaskDelay(pdMS_TO_TICKS(2000));
 
+    }
+}
 
+/**
+ * @description: 任务9:实现上位机TCP对系统的远程控制
+ * @param {void} *pvParameters
+ * @return {*}
+ */
+void task9(void *pvParameters)
+{
+    Esp32CmdMsg_t cmd_msg;
+    const char *value_text;
+    char *end_ptr;
+    char *number_end_ptr;
+    long temp_limit_c;
+
+    /* 任务9负责处理ESP32转发过来的TCP控制命令。
+     * USART2的DMA+IDLE回调只负责接收一帧命令并放入esp32_cmd_queue_handle。
+     * 真正的字符串解析、参数修改、ACK/ERR应答都放在任务里做，
+     * 这样可以避免在中断回调里执行耗时逻辑。
+     */
+    (void)pvParameters;
+    while(1)
+    {
+        /* 阻塞等待ESP32命令队列。
+         * 队列中每个cmd_msg.text都是一条完整命令，例如："SET_TEMP=26\r\n"。
+         */
+        if(xQueueReceive(esp32_cmd_queue_handle, &cmd_msg, portMAX_DELAY) == pdTRUE)
+        {
+            /* 判断是否为设置温度上限的命令。
+             * 命令格式约定为：SET_TEMP=26
+             */
+            if(strncmp(cmd_msg.text,
+                       ESP32_CMD_TEMP_HIGH_PREFIX,
+                       sizeof(ESP32_CMD_TEMP_HIGH_PREFIX) - 1U) == 0)
+            {
+                /* value_text指向等号后面的数值部分。
+                 * 例如cmd_msg.text是"SET_TEMP=26"，value_text就指向"26"。
+                 */
+                value_text = &cmd_msg.text[sizeof(ESP32_CMD_TEMP_HIGH_PREFIX) - 1U];
+
+                /* 把字符串温度转换成整数。
+                 * strtol会通过end_ptr告诉我们数字解析到哪里结束，
+                 * 这样可以检查"SET_TEMP=26abc"这类非法命令。
+                 */
+                temp_limit_c = strtol(value_text, &end_ptr, 10);
+                number_end_ptr = end_ptr;
+
+                /* 允许命令末尾带空格、回车或换行。
+                 * ESP32/TCP经常会发送"SET_TEMP=26\r\n"，这里把这些结尾字符跳过。
+                 */
+                while((*end_ptr == ' ') || (*end_ptr == '\r') || (*end_ptr == '\n'))
+                {
+                    end_ptr++;
+                }
+
+                /* 判断命令是否合法：
+                 * 1. number_end_ptr != value_text：说明至少成功解析到了一个数字；
+                 * 2. *end_ptr == '\0'：说明数字后面没有abc这种非法字符；
+                 * 3. 温度范围限制在-40到85摄氏度之间，避免写入明显不合理的阈值。
+                 */
+                if ((number_end_ptr != value_text) &&
+                    (*end_ptr == '\0') &&
+                    (temp_limit_c >= -40L) &&
+                    (temp_limit_c <= 85L))
+                {
+                    /* 修改全局配置g_system_config前必须先拿config_mutex。
+                     * 这样可以避免其它任务同时读取/修改配置时发生数据竞争。
+                     */
+                    if(xSemaphoreTake(config_mutex,portMAX_DELAY)==pdTRUE)
+                    {
+                        g_system_config.temp_high_limit = (float)temp_limit_c;
+                        xSemaphoreGive(config_mutex);
+                    }
+
+                    /* 本地串口1打印调试信息，方便确认命令确实被STM32解析执行。 */
+                    UART_Log("TEMP LIMIT SET TO %ld C\r\n", temp_limit_c);
+
+                    /* 通过USART2回ACK给ESP32，再由ESP32转发给TCP上位机。
+                     * ESP32_SendSetTempAck()内部会使用esp32_uart_mutex保护USART2发送。
+                     */
+                    ESP32_SendSetTempAck(temp_limit_c);
+                }
+                else
+                {
+                    /* 命令前缀正确，但是参数非法，例如：
+                     * SET_TEMP=abc
+                     * SET_TEMP=200
+                     * SET_TEMP=26abc
+                     */
+                    UART_Log("TEMP LIMIT CMD ERR:%s\r\n", cmd_msg.text);
+                    ESP32_SendText("ERR:SET_TEMP RANGE\r\n");
+
+                }
+            }
+
+            else if(strstr(cmd_msg.text, "ESP32_WIFI_OK") != NULL)
+            {
+                /* ESP32上报WIFI连接成功，置位事件标志，OLED任务可根据该标志显示状态。 */
+                UART_Log("ESP32 WIFI OK\r\n");
+                xEventGroupSetBits(event_group_handle, EVENT_ESP32_WIFI_OK);
+            }
+            else if(strstr(cmd_msg.text, "ESP32_WIFI_ERR") != NULL)
+            {
+                /* ESP32上报WIFI连接失败。 */
+                UART_Log("ESP32 WIFI ERR\r\n");
+                xEventGroupSetBits(event_group_handle, EVENT_ESP32_WIFI_ERR);
+            }
+            else if(strstr(cmd_msg.text, "ESP32_TCP_OK") != NULL)
+            {
+                /* ESP32上报TCP连接成功。 */
+                UART_Log("ESP32 TCP OK\r\n");
+                xEventGroupSetBits(event_group_handle, EVENT_ESP32_TCP_OK);
+            }
+            else if(strstr(cmd_msg.text, "ESP32_TCP_ERR") != NULL)
+            {
+                /* ESP32上报TCP连接失败。 */
+                UART_Log("ESP32 TCP ERR\r\n");
+                xEventGroupSetBits(event_group_handle, EVENT_ESP32_TCP_ERR);
+            }
+            else
+            {
+                /* 收到了STM32当前不支持的命令。
+                 * 给上位机明确返回ERR，避免上位机一直等待ACK。
+                 */
+                UART_Log("ESP32 UNKNOWN CMD:%s\r\n", cmd_msg.text);
+                ESP32_SendText("ERR:UNKNOWN_CMD\r\n");
+            }
+        }
+    }
+}
 
 void vApplicationIdleHook(void)
 {

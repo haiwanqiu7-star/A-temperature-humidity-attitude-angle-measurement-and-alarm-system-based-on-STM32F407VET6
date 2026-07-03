@@ -32,6 +32,8 @@
 /* USER CODE END 0 */
 
 UART_HandleTypeDef huart1;
+UART_HandleTypeDef huart2;
+DMA_HandleTypeDef hdma_usart2_rx;
 
 /* USART1 init function */
 
@@ -60,6 +62,35 @@ void MX_USART1_UART_Init(void)
   /* USER CODE BEGIN USART1_Init 2 */
 
   /* USER CODE END USART1_Init 2 */
+
+}
+/* USART2 init function */
+
+void MX_USART2_UART_Init(void)
+{
+
+  /* USER CODE BEGIN USART2_Init 0 */
+
+  /* USER CODE END USART2_Init 0 */
+
+  /* USER CODE BEGIN USART2_Init 1 */
+
+  /* USER CODE END USART2_Init 1 */
+  huart2.Instance = USART2;
+  huart2.Init.BaudRate = 115200;
+  huart2.Init.WordLength = UART_WORDLENGTH_8B;
+  huart2.Init.StopBits = UART_STOPBITS_1;
+  huart2.Init.Parity = UART_PARITY_NONE;
+  huart2.Init.Mode = UART_MODE_TX_RX;
+  huart2.Init.HwFlowCtl = UART_HWCONTROL_NONE;
+  huart2.Init.OverSampling = UART_OVERSAMPLING_16;
+  if (HAL_UART_Init(&huart2) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN USART2_Init 2 */
+
+  /* USER CODE END USART2_Init 2 */
 
 }
 
@@ -94,6 +125,68 @@ void HAL_UART_MspInit(UART_HandleTypeDef* uartHandle)
 
   /* USER CODE END USART1_MspInit 1 */
   }
+  else if(uartHandle->Instance==USART2)
+  {
+  /* USER CODE BEGIN USART2_MspInit 0 */
+
+  /* USER CODE END USART2_MspInit 0 */
+    /* USART2 clock enable */
+    __HAL_RCC_USART2_CLK_ENABLE();
+
+    __HAL_RCC_GPIOA_CLK_ENABLE();
+    /**USART2 GPIO Configuration
+    PA2     ------> USART2_TX
+    PA3     ------> USART2_RX
+    */
+    GPIO_InitStruct.Pin = GPIO_PIN_2|GPIO_PIN_3;
+    GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
+    GPIO_InitStruct.Pull = GPIO_NOPULL;
+    GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
+    GPIO_InitStruct.Alternate = GPIO_AF7_USART2;
+    HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+
+    /* USART2 DMA Init */
+    /* USART2_RX Init */
+    /* On STM32F407, USART2_RX uses DMA1 Stream5 Channel4.
+     * DMA receives from the USART data register and writes into memory.
+     */
+    hdma_usart2_rx.Instance = DMA1_Stream5;
+    hdma_usart2_rx.Init.Channel = DMA_CHANNEL_4;
+    hdma_usart2_rx.Init.Direction = DMA_PERIPH_TO_MEMORY;
+
+    /* USART data register address must stay fixed, so PeriphInc is disabled.
+     * Memory address must move forward for each received byte, so MemInc is enabled.
+     */
+    hdma_usart2_rx.Init.PeriphInc = DMA_PINC_DISABLE;
+    hdma_usart2_rx.Init.MemInc = DMA_MINC_ENABLE;
+
+    /* USART receives byte data, so both peripheral and memory alignment are byte. */
+    hdma_usart2_rx.Init.PeriphDataAlignment = DMA_PDATAALIGN_BYTE;
+    hdma_usart2_rx.Init.MemDataAlignment = DMA_MDATAALIGN_BYTE;
+
+    /* Normal mode stops on transfer/event completion.
+     * HAL_UARTEx_RxEventCallback() restarts ReceiveToIdle DMA for the next frame.
+     */
+    hdma_usart2_rx.Init.Mode = DMA_NORMAL;
+    hdma_usart2_rx.Init.Priority = DMA_PRIORITY_HIGH;
+    hdma_usart2_rx.Init.FIFOMode = DMA_FIFOMODE_DISABLE;
+    if (HAL_DMA_Init(&hdma_usart2_rx) != HAL_OK)
+    {
+      Error_Handler();
+    }
+
+    /* Link this DMA handle to huart2.hdmarx.
+     * HAL_UARTEx_ReceiveToIdle_DMA() uses huart2.hdmarx to start/stop RX DMA.
+     */
+    __HAL_LINKDMA(uartHandle,hdmarx,hdma_usart2_rx);
+
+    /* USART2 interrupt Init */
+    HAL_NVIC_SetPriority(USART2_IRQn, 6, 0);
+    HAL_NVIC_EnableIRQ(USART2_IRQn);
+  /* USER CODE BEGIN USART2_MspInit 1 */
+
+  /* USER CODE END USART2_MspInit 1 */
+  }
 }
 
 void HAL_UART_MspDeInit(UART_HandleTypeDef* uartHandle)
@@ -118,6 +211,29 @@ void HAL_UART_MspDeInit(UART_HandleTypeDef* uartHandle)
   /* USER CODE BEGIN USART1_MspDeInit 1 */
 
   /* USER CODE END USART1_MspDeInit 1 */
+  }
+  else if(uartHandle->Instance==USART2)
+  {
+  /* USER CODE BEGIN USART2_MspDeInit 0 */
+
+  /* USER CODE END USART2_MspDeInit 0 */
+    /* Peripheral clock disable */
+    __HAL_RCC_USART2_CLK_DISABLE();
+
+    /**USART2 GPIO Configuration
+    PA2     ------> USART2_TX
+    PA3     ------> USART2_RX
+    */
+    HAL_GPIO_DeInit(GPIOA, GPIO_PIN_2|GPIO_PIN_3);
+
+    /* USART2 DMA DeInit */
+    HAL_DMA_DeInit(uartHandle->hdmarx);
+
+    /* USART2 interrupt Deinit */
+    HAL_NVIC_DisableIRQ(USART2_IRQn);
+  /* USER CODE BEGIN USART2_MspDeInit 1 */
+
+  /* USER CODE END USART2_MspDeInit 1 */
   }
 }
 
@@ -172,27 +288,97 @@ void UART_Log(const char*fmt, ...)
      */
     xQueueSend(uart_queue_handle,&msg,0);
 }
-/* USER CODE END 1 */
+
 void SD_Log(const char*fmt,...)
 {
-  SD_Msg_t SD_msg;
-  va_list args;
-  int len;
-  if(fmt==NULL)
-  {
-    return;
-  }
-  if(SD_queue_handle==NULL)
-  {
-    return;
-  }
-  va_start(args,fmt);
-  len=vsnprintf((char*)SD_msg.text,sizeof(SD_msg.text),fmt,args);
-  va_end(args);
-  if(len<0)
-  {
-    return;
-  }
-  SD_msg.text[sizeof(SD_msg.text) - 1U] = '\0';
-  xQueueSend(SD_queue_handle,&SD_msg,0);
+    /* SD_Log() 和 UART_Log() 的思路一样：
+     * 先把格式化后的字符串放进 SD_Msg_t，再发送到 SD 队列。
+     * task6 会从 SD_queue_handle 中取出消息，并真正写入 SD 卡。
+     */
+    SD_Msg_t SD_msg;
+    va_list args;
+    int len;
+
+    /* fmt 是格式化字符串，不能是 NULL。 */
+    if(fmt == NULL)
+    {
+        return;
+    }
+
+    /* SD_queue_handle 在 freertos_start() 中创建。
+     * 如果队列还没创建，就不能发送 SD 日志消息。
+     */
+    if(SD_queue_handle == NULL)
+    {
+        return;
+    }
+
+    /* 把可变参数格式化成字符串。
+     * 例如 SD_Log("T=%.2f\r\n", temperature);
+     */
+    va_start(args,fmt);
+    len = vsnprintf((char*)SD_msg.text,sizeof(SD_msg.text),fmt,args);
+    va_end(args);
+
+    /* len < 0 表示格式化失败，直接返回。 */
+    if(len < 0)
+    {
+        return;
+    }
+
+    /* 保证字符串最后一定有 '\0'，即使内容太长被 vsnprintf 截断。 */
+    SD_msg.text[sizeof(SD_msg.text) - 1U] = '\0';
+
+    /* 发送到 SD 队列。
+     * 这里等待时间为 0：队列满了就丢弃本条日志，避免传感器任务被 SD 卡写入阻塞。
+     */
+    xQueueSend(SD_queue_handle,&SD_msg,0);
 }
+void ESP32_SendText(const char *text)
+{
+    uint16_t len;
+
+    if(text==NULL)
+    {
+        return;
+    }
+
+    len = (uint16_t)strlen(text);
+
+    /* USART2 同时承担两类发送：
+     * 1. task8 周期性上传传感器数据到 ESP32；
+     * 2. task9 收到 TCP 命令后回复 ACK/ERR。
+     * 用 esp32_uart_mutex 串行化发送，避免两条字符串交叉混在一起。
+     */
+    if(esp32_uart_mutex != NULL)
+    {
+        if(xSemaphoreTake(esp32_uart_mutex, pdMS_TO_TICKS(200U)) == pdTRUE)
+        {
+            (void)HAL_UART_Transmit(&huart2,
+                                    (uint8_t *)text,
+                                    len,
+                                    200);
+            xSemaphoreGive(esp32_uart_mutex);
+        }
+    }
+    else
+    {
+        /* 兜底：如果 FreeRTOS 还没创建互斥锁，就直接发送。
+         * 当前设计里 ESP32_SendText() 主要在任务中使用，正常不会走到这里。
+         */
+        (void)HAL_UART_Transmit(&huart2,
+                                (uint8_t *)text,
+                                len,
+                                200);
+    }
+}
+
+void ESP32_SendSetTempAck(long temp_limit_c)
+{
+  char ack_buf[48];
+  snprintf(ack_buf,sizeof(ack_buf),
+           "ACK:SET_TEMP=%ld\r\n",
+           temp_limit_c);
+  ESP32_SendText(ack_buf);
+}
+/* USER CODE END 1 */

@@ -23,6 +23,7 @@ virtualFolder:
                 - path: ../Core/Src/main.c
                 - path: ../Core/Src/gpio.c
                 - path: ../Core/Src/adc.c
+                - path: ../Core/Src/dma.c
                 - path: ../Core/Src/usart.c
                 - path: ../Core/Src/stm32f4xx_it.c
                 - path: ../Core/Src/stm32f4xx_hal_msp.c
@@ -37,10 +38,12 @@ virtualFolder:
                 - path: ../Core/Src/inv_mpu_dmp_motion_driver.c
                 - path: ../Core/Src/MPU6050.c
                 - path: ../Core/Inc/FreeRTOSConfig.h
+                - path: ../Core/Inc/dma.h
                 - path: ../Core/Src/Freertos_demo.c
                 - path: ../Core/Src/buzzer.c
                 - path: ../Core/Src/sd_spi.c
                 - path: ../Core/Inc/sd_spi.h
+
               folders: []
             - name: FATFS
               files: []

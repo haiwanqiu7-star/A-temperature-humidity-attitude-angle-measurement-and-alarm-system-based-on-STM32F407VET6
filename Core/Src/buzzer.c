@@ -4,25 +4,28 @@
 #include "buzzer.h"
 #include "MPU6050.h"
 #include "bme280.h"
+#include "Freertos_demo.h"
 /* MPU6050 is configured to +/-2g by mpu_init(), so 1g equals 16384 LSB.
  * If the accelerometer range is changed later, update this scale too.
  */
+
 #define MPU6050_ACCEL_LSB_PER_G             16384.0f
 #define MPU6050_GRAVITY_G                   1.0f
 #define BUZZER_MPU6050_STARTUP_IGNORE_MS    2000U
-#define BUZZER_MPU6050_BEEP_MS              200U
 #define BUZZER_MPU6050_BEEP_COOLDOWN_MS     800U
 
 /* BME280_Data_t uses fixed-point units:
  * temperature: 0.01 C, so 30.00 C is 3000.
  * humidity:    0.01 %RH, so 80.00 %RH is 8000.
  */
+
 #define BME280_TEMP_HIGH_CENTI_C          2800
 #define BME280_TEMP_LOW_CENTI_C           2000
 #define BME280_HUMIDITY_HIGH_CENTI_RH     8000U
 #define BME280_HUMIDITY_LOW_CENTI_RH      2000U
 #define BUZZER_BME280_BEEP_MS             500U
 #define BUZZER_BME280_BEEP_COOLDOWN_MS    2000U
+
 
 extern BME280_Data_t bme_data;
 void Buzzer_On(void)
@@ -127,7 +130,9 @@ uint8_t Buzzer_MPU6050_Detect(void)
         if ((last_beep_tick == 0U) || ((now - last_beep_tick) >= BUZZER_MPU6050_BEEP_COOLDOWN_MS))
         {
             last_beep_tick = now;
-            Buzzer_Beep(BUZZER_MPU6050_BEEP_MS);
+            /* 这里只返回报警结果，不直接蜂鸣。
+             * task3 会在释放 I2C 互斥锁后再调用 Buzzer_Beep()，避免蜂鸣延时占住 I2C 总线。
+             */
             return 1U;
         }
     }
@@ -142,7 +147,7 @@ uint8_t Buzzer_BME280_Detect(void)
 {
     uint32_t now;
     static uint32_t last_bme280_beep_tick=0U;
-    if(bme_data.temperature>BME280_TEMP_HIGH_CENTI_C)
+    if(bme_data.temperature>g_system_config.temp_high_limit*100.0f)
     {
         now=HAL_GetTick();
         if((last_bme280_beep_tick==0U||
@@ -153,7 +158,7 @@ uint8_t Buzzer_BME280_Detect(void)
         } 
          return 1U;  
     }
-    if(bme_data.temperature<BME280_TEMP_LOW_CENTI_C)
+    if(bme_data.temperature<g_system_config.temp_low_limit*100.0f)
     {
         now=HAL_GetTick();
         if((last_bme280_beep_tick==0U||
@@ -165,7 +170,7 @@ uint8_t Buzzer_BME280_Detect(void)
         }
         return 2U;
     }
-    if(bme_data.humidity>BME280_HUMIDITY_HIGH_CENTI_RH)
+    if(bme_data.humidity>g_system_config.humidity_high_limit*100.0f)
     {
         now=HAL_GetTick();
         if((last_bme280_beep_tick==0U||
@@ -176,7 +181,7 @@ uint8_t Buzzer_BME280_Detect(void)
         }
         return 3U;
     }
-    if(bme_data.humidity<BME280_HUMIDITY_LOW_CENTI_RH)
+    if(bme_data.humidity<g_system_config.humidity_low_limit*100.0f)
     {
         now=HAL_GetTick();
         if((last_bme280_beep_tick==0U||

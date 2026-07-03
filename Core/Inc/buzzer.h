@@ -8,6 +8,7 @@
 /* The current buzzer circuit is active-low: RESET sounds, SET turns it off. */
 #define BUZZER_ACTIVE_LEVEL GPIO_PIN_RESET
 #define BUZZER_INACTIVE_LEVEL GPIO_PIN_SET
+#define BUZZER_MPU6050_BEEP_MS 200U
 
 void Buzzer_On(void);
 void Buzzer_Off(void);
